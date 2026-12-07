@@ -1,0 +1,366 @@
+# =============================================================
+# DevSecOps Monitoring Stack — Docker Compose (versi diperbaiki)
+# Pertemuan 13: Security Monitoring & Observability
+# Kelompok 6
+# =============================================================
+# LOG PIPELINE    : nginx / sshd -> Filebeat -> Logstash -> Elasticsearch -> Kibana SIEM
+# METRICS PIPELINE: node-exporter, nginx-exporter, demo-app, blackbox -> Prometheus -> Alertmanager
+# VISUALISASI     : Prometheus + Elasticsearch -> Grafana (dashboard + unified alerting)
+# Notifikasi alert (Alertmanager & Grafana) dikirim ke webhook demo-app (/webhook/*)
+# =============================================================
+
+name: devsecops-monitoring
+
+networks:
+  monitoring:
+    driver: bridge
+
+volumes:
+  esdata:
+  prometheusdata:
+  grafanadata:
+  alertmanagerdata:
+  sshlogs:          # auth.log sshd, dibaca Filebeat & demo-app
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "2"
+
+services:
+
+  # ============================================================
+  # ELASTICSEARCH
+  # ============================================================
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTIC_VERSION}
+    container_name: elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=true
+      - xpack.security.http.ssl.enabled=false
+      - xpack.license.self_generated.type=basic
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - "ES_JAVA_OPTS=-Xms${ES_HEAP} -Xmx${ES_HEAP}"
+      - bootstrap.memory_lock=true
+      - cluster.routing.allocation.disk.threshold_enabled=false
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+      nofile: { soft: 65536, hard: 65536 }
+    mem_limit: 1400m
+    ports:
+      - "127.0.0.1:${ELASTICSEARCH_PORT}:9200"
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -u elastic:$${ELASTIC_PASSWORD} http://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 30s
+    networks: [monitoring]
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ============================================================
+  # SETUP (one-shot): password kibana_system, user least-privilege,
+  # index template security-logs (response=integer, geo_point, ip)
+  # ============================================================
+  setup:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTIC_VERSION}
+    container_name: es-setup
+    user: "0"
+    environment:
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - KIBANA_SYSTEM_PASSWORD=${KIBANA_SYSTEM_PASSWORD}
+      - LOGSTASH_WRITER_PASSWORD=${LOGSTASH_WRITER_PASSWORD}
+      - GRAFANA_READER_PASSWORD=${GRAFANA_READER_PASSWORD}
+    volumes:
+      - ./setup:/setup:ro
+    command: ["bash", "/setup/setup.sh"]
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    networks: [monitoring]
+    logging: *default-logging
+    restart: "no"
+
+  # ============================================================
+  # KIBANA (SIEM / Security app)
+  # ============================================================
+  kibana:
+    image: docker.elastic.co/kibana/kibana:${ELASTIC_VERSION}
+    container_name: kibana
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+      # Kibana 8 menolak superuser 'elastic' -> pakai user bawaan kibana_system
+      - ELASTICSEARCH_USERNAME=kibana_system
+      - ELASTICSEARCH_PASSWORD=${KIBANA_SYSTEM_PASSWORD}
+      # Wajib untuk Alerting & Detection Rules
+      - XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+      - XPACK_SECURITY_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+      - XPACK_REPORTING_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+      - TELEMETRY_OPTIN=false
+      - NODE_OPTIONS=--max-old-space-size=800
+    mem_limit: 1200m
+    ports:
+      - "127.0.0.1:${KIBANA_PORT}:5601"
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -I http://localhost:5601 | grep -q 'HTTP/1.1 302 Found'"]
+      interval: 15s
+      timeout: 10s
+      retries: 40
+      start_period: 60s
+    networks: [monitoring]
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ============================================================
+  # LOGSTASH
+  # ============================================================
+  logstash:
+    image: docker.elastic.co/logstash/logstash:${ELASTIC_VERSION}
+    container_name: logstash
+    environment:
+      - LOGSTASH_WRITER_PASSWORD=${LOGSTASH_WRITER_PASSWORD}
+      - "LS_JAVA_OPTS=-Xms${LS_HEAP} -Xmx${LS_HEAP}"
+      # Field klasik (clientip, response, agent) sesuai panduan & KQL
+      - PIPELINE_ECS_COMPATIBILITY=disabled
+      - PIPELINE_WORKERS=1
+      - XPACK_MONITORING_ENABLED=false
+      - CONFIG_RELOAD_AUTOMATIC=true
+    mem_limit: 850m
+    volumes:
+      - ./logstash/pipeline:/usr/share/logstash/pipeline:ro
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9600/_node/pipelines | grep -q '\"main\"'"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 40s
+    networks: [monitoring]
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ============================================================
+  # FILEBEAT — hanya log nginx + sshd (tanpa log container lain
+  # agar tidak terjadi feedback loop log Logstash)
+  # ============================================================
+  filebeat:
+    image: docker.elastic.co/beats/filebeat:${ELASTIC_VERSION}
+    container_name: filebeat
+    user: root
+    command: ["filebeat", "-e", "--strict.perms=false"]
+    volumes:
+      - ./filebeat/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro
+      - ./nginx/logs:/var/log/nginx:ro
+      - sshlogs:/var/log/ssh:ro
+    depends_on:
+      logstash:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "filebeat test output -c /usr/share/filebeat/filebeat.yml --strict.perms=false | grep -q 'talk to server... OK'"]
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 20s
+    networks: [monitoring]
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ============================================================
+  # DEMO APP (Python) — aplikasi target, expose /metrics:
+  #   http_requests_total, http_req_duration (histogram),
+  #   auth_failed_total (login web + SSH dari auth.log)
+  # Juga menjadi penerima webhook notifikasi alert.
+  # ============================================================
+  demo-app:
+    build: ./app
+    image: p13-demo-app:latest
+    container_name: demo-app
+    environment:
+      - SSH_AUTH_LOG=/var/log/ssh/auth.log
+      - APP_ADMIN_PASSWORD=${APP_ADMIN_PASSWORD}
+      - APP_API_TOKEN=${APP_API_TOKEN}
+    volumes:
+      - sshlogs:/var/log/ssh:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks: [monitoring]
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ============================================================
+  # NGINX — reverse proxy di depan demo-app (log akses + rate limit)
+  # ============================================================
+  nginx:
+    image: nginx:alpine
+    container_name: nginx-app
+    ports:
+      - "${NGINX_PORT}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/logs:/var/log/nginx
+    depends_on:
+      demo-app:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks: [monitoring]
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ============================================================
+  # SSH SERVER — target simulasi brute force, log ke auth.log
+  # ============================================================
+  ssh-server:
+    build: ./ssh-server
+    image: p13-ssh-server:latest
+    container_name: ssh-server
+    environment:
+      - SSH_LAB_USER=${SSH_LAB_USER}
+      - SSH_LAB_PASSWORD=${SSH_LAB_PASSWORD}
+    ports:
+      - "127.0.0.1:${SSH_PORT}:22"
+    volumes:
+      - sshlogs:/var/log/ssh
+    networks: [monitoring]
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ============================================================
+  # EXPORTERS
+  # ============================================================
+  nginx-exporter:
+    image: nginx/nginx-prometheus-exporter:latest
+    container_name: nginx-exporter
+    command: ["--nginx.scrape-uri=http://nginx/nginx_status"]
+    depends_on: [nginx]
+    networks: [monitoring]
+    logging: *default-logging
+    restart: unless-stopped
+
+  node-exporter:
+    image: prom/node-exporter:latest
+    container_name: node-exporter
+    command:
+      - '--path.rootfs=/host'
+      - '--path.procfs=/host/proc'
+      - '--path.sysfs=/host/sys'
+      - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|run|var/lib/docker/.+|host)($$|/)'
+    pid: host
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      # tanpa 'rslave': root mount WSL2 bukan shared mount
+      - /:/host:ro
+    networks: [monitoring]
+    logging: *default-logging
+    restart: unless-stopped
+
+  blackbox-exporter:
+    image: prom/blackbox-exporter:latest
+    container_name: blackbox-exporter
+    networks: [monitoring]
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ============================================================
+  # PROMETHEUS + ALERTMANAGER
+  # ============================================================
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=7d'
+      - '--web.enable-lifecycle'
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT}:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules:/etc/prometheus/rules:ro
+      - prometheusdata:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    networks: [monitoring]
+    logging: *default-logging
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:latest
+    container_name: alertmanager
+    command:
+      - '--config.file=/etc/alertmanager/alertmanager.yml'
+      - '--storage.path=/alertmanager'
+    ports:
+      - "127.0.0.1:${ALERTMANAGER_PORT}:9093"
+    volumes:
+      - ./prometheus/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanagerdata:/alertmanager
+    networks: [monitoring]
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ============================================================
+  # GRAFANA
+  # ============================================================
+  grafana:
+    image: grafana/grafana:${GRAFANA_VERSION}
+    container_name: grafana
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD}
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_ANALYTICS_REPORTING_ENABLED=false
+      # hanya unified alerting (legacy alerting dihapus — bentrok di starter)
+      - GF_UNIFIED_ALERTING_ENABLED=true
+      - GRAFANA_READER_PASSWORD=${GRAFANA_READER_PASSWORD}
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT}:3000"
+    volumes:
+      - grafanadata:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    networks: [monitoring]
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ============================================================
+  # ATTACKER (profile 'attack') — generator traffic & serangan simulasi
+  #   docker compose --profile attack run --rm attacker
+  # ============================================================
+  attacker:
+    build: ./attacker
+    image: p13-attacker:latest
+    profiles: ["attack"]
+    environment:
+      - TARGET_HTTP=http://nginx
+      - TARGET_SSH=ssh-server
+      - SSH_LAB_USER=${SSH_LAB_USER}
+    networks: [monitoring]

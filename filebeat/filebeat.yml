@@ -1,0 +1,46 @@
+# =============================================================
+# Filebeat — lightweight log shipper
+# Pertemuan 13: Security Monitoring & Observability
+# =============================================================
+# Sumber log (hanya log keamanan yang relevan):
+#   1. Nginx access log   -> fields.log_type = nginx_access
+#   2. Nginx error log    -> fields.log_type = nginx_error  (termasuk rate limit)
+#   3. sshd auth log      -> fields.log_type = auth         (SSH brute force)
+# Input "container" + autodiscover dari starter DIHAPUS: mengambil log semua
+# container (termasuk Logstash sendiri) sehingga terjadi feedback loop.
+# =============================================================
+
+filebeat.inputs:
+
+  - type: filestream
+    id: nginx-access
+    paths: ["/var/log/nginx/access.log"]
+    fields: { log_type: nginx_access }
+    tags: ["nginx", "access"]
+
+  - type: filestream
+    id: nginx-error
+    paths: ["/var/log/nginx/error.log"]
+    fields: { log_type: nginx_error }
+    tags: ["nginx", "error"]
+
+  - type: filestream
+    id: ssh-auth
+    paths: ["/var/log/ssh/auth.log"]
+    fields: { log_type: auth }
+    tags: ["ssh", "auth"]
+
+processors:
+  - drop_fields:
+      fields: ["agent.ephemeral_id", "agent.id", "ecs", "input"]
+      ignore_missing: true
+
+output.logstash:
+  hosts: ["logstash:5044"]
+
+setup.template.enabled: false
+setup.ilm.enabled: false
+
+logging.level: info
+logging.to_files: false
+logging.to_stderr: true

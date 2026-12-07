@@ -1,0 +1,44 @@
+# =============================================================
+# Grafana Datasource Provisioning
+# =============================================================
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    uid: prometheus_ds
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      httpMethod: POST
+      timeInterval: 15s
+
+  - name: Elasticsearch
+    type: elasticsearch
+    access: proxy
+    uid: elasticsearch_ds
+    url: http://elasticsearch:9200
+    editable: false
+    # user read-only (dibuat oleh container setup); password dari env,
+    # bukan hardcoded seperti di starter
+    basicAuth: true
+    basicAuthUser: grafana_reader
+    secureJsonData:
+      basicAuthPassword: $GRAFANA_READER_PASSWORD
+    jsonData:
+      index: "security-logs-*"
+      timeField: "@timestamp"
+      logMessageField: message
+      maxConcurrentShardRequests: 5
+
+  - name: Alertmanager
+    type: alertmanager
+    access: proxy
+    uid: alertmanager_ds
+    url: http://alertmanager:9093
+    editable: false
+    jsonData:
+      implementation: prometheus
+      handleGrafanaManagedAlerts: false

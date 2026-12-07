@@ -1,0 +1,77 @@
+# =============================================================
+# Prometheus Configuration
+# Pertemuan 13: Security Monitoring & Observability
+# =============================================================
+
+global:
+  scrape_interval:     15s
+  scrape_timeout:      10s
+  evaluation_interval: 15s
+  external_labels:
+    environment: 'lab'
+    team:        'security'
+    course:      'devsecops-p13'
+
+rule_files:
+  - "rules/security_rules.yml"
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['alertmanager:9093']
+
+scrape_configs:
+
+  # 1. Prometheus self-monitoring
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # 2. Node Exporter — metrik OS/host (CPU, memori, disk)
+  - job_name: 'node-exporter'
+    static_configs:
+      - targets: ['node-exporter:9100']
+        labels:
+          node: 'docker-host-wsl2'
+
+  # 3. Nginx Exporter — koneksi aktif & total request (stub_status)
+  - job_name: 'nginx'
+    static_configs:
+      - targets: ['nginx-exporter:9113']
+
+  # 4. Aplikasi (app-custom) — http_requests_total, http_req_duration, auth_failed_total
+  - job_name: 'app-custom'
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['demo-app:8000']
+        labels:
+          app: 'demo-app'
+
+  # 5. Alertmanager self-monitoring
+  - job_name: 'alertmanager'
+    static_configs:
+      - targets: ['alertmanager:9093']
+
+  # 6. Blackbox Exporter — probe ketersediaan endpoint HTTP
+  #    (target internal; URL example.com di panduan tidak bisa diakses)
+  - job_name: 'blackbox-http'
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets:
+          - http://nginx/health
+          - http://grafana:3000/api/health
+          - http://kibana:5601/login
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox-exporter:9115
+
+  # 7. Blackbox exporter itu sendiri
+  - job_name: 'blackbox-exporter'
+    static_configs:
+      - targets: ['blackbox-exporter:9115']

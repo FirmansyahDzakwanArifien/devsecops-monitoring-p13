@@ -1,0 +1,153 @@
+# =============================================================
+# Deploy & Verify Security Monitoring Stack
+# Pertemuan 13 — bonus CI/CD
+# =============================================================
+# Perbaikan dari starter:
+#  - deploy & verify dalam SATU job/runner (starter: job terpisah -> verify
+#    mengecek localhost runner lain yang kosong)
+#  - promtool dipanggil dengan --entrypoint (starter: "unexpected promtool")
+#  - tanpa kredensial hardcoded: .env dibuat dari .env.example + secret acak
+#  - cek ES memvalidasi jumlah dokumen > 0 (starter hanya cek HTTP 200)
+# =============================================================
+name: Deploy with Security Monitoring
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: monitoring-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # ------------------------------------------------------------
+      # 1. Validasi statis
+      # ------------------------------------------------------------
+      - name: Validate Prometheus config & alert rules (promtool)
+        run: |
+          docker run --rm --entrypoint promtool -v "$PWD/prometheus:/p:ro" prom/prometheus:latest \
+            check config /p/prometheus.yml
+          docker run --rm --entrypoint promtool -v "$PWD/prometheus:/p:ro" prom/prometheus:latest \
+            check rules /p/rules/security_rules.yml
+
+      - name: Validate Alertmanager config (amtool)
+        run: |
+          docker run --rm --entrypoint amtool -v "$PWD/prometheus:/p:ro" prom/alertmanager:latest \
+            check-config /p/alertmanager.yml
+
+      - name: Validate dashboard JSON & shell scripts
+        run: |
+          jq -e '.panels | length >= 6' grafana/dashboards/security.json
+          for f in setup/setup.sh scripts/*.sh attacker/simulate.sh ssh-server/entrypoint.sh; do bash -n "$f"; done
+
+      # ------------------------------------------------------------
+      # 2. Deploy
+      # ------------------------------------------------------------
+      - name: Generate .env (secret acak, tidak disimpan di repo)
+        run: |
+          cp .env.example .env
+          for key in ELASTIC_PASSWORD KIBANA_SYSTEM_PASSWORD LOGSTASH_WRITER_PASSWORD \
+                     GRAFANA_READER_PASSWORD GRAFANA_PASSWORD SSH_LAB_PASSWORD \
+                     APP_ADMIN_PASSWORD APP_API_TOKEN; do
+            val=$(openssl rand -hex 16)
+            echo "::add-mask::$val"
+            sed -i "s|^$key=.*|$key=$val|" .env
+          done
+          key=$(openssl rand -hex 32); echo "::add-mask::$key"
+          sed -i "s|^KIBANA_ENCRYPTION_KEY=.*|KIBANA_ENCRYPTION_KEY=$key|" .env
+          ! grep -q CHANGE_ME_ .env
+
+      - name: Kernel setting untuk Elasticsearch
+        run: sudo sysctl -w vm.max_map_count=262144
+
+      - name: Deploy stack
+        run: |
+          docker compose config -q
+          docker compose up -d --build
+
+      - name: Wait for services healthy
+        run: |
+          services="elasticsearch kibana logstash filebeat demo-app nginx-app prometheus grafana"
+          for i in $(seq 1 60); do
+            pending=""
+            for s in $services; do
+              st=$(docker inspect -f '{{.State.Health.Status}}' "$s" 2>/dev/null || echo missing)
+              [ "$st" = healthy ] || pending="$pending $s($st)"
+            done
+            [ -z "$pending" ] && { echo "semua healthy"; exit 0; }
+            echo "[$i] menunggu:$pending"; sleep 10
+          done
+          docker compose ps; exit 1
+
+      - name: Generate simulated traffic & attacks
+        run: docker compose --profile attack run --rm attacker all 90
+
+      # ------------------------------------------------------------
+      # 3. Verifikasi
+      # ------------------------------------------------------------
+      - name: Verify Prometheus targets (semua UP)
+        run: |
+          sleep 20
+          curl -s localhost:9090/api/v1/targets \
+            | jq -r '.data.activeTargets[] | "\(.labels.job)\t\(.labels.instance)\t\(.health)"'
+          UNHEALTHY=$(curl -s localhost:9090/api/v1/targets \
+            | jq -r '.data.activeTargets[] | select(.health != "up") | .labels.job')
+          if [ -n "$UNHEALTHY" ]; then echo "Target DOWN: $UNHEALTHY"; exit 1; fi
+
+      - name: Check Elasticsearch index (>= 100 dokumen)
+        run: |
+          set -a; . ./.env; set +a
+          sleep 15
+          COUNT=$(curl -s -u "elastic:$ELASTIC_PASSWORD" "localhost:9200/security-logs-*/_count" | jq '.count')
+          echo "security-logs-* count = $COUNT"
+          [ "${COUNT:-0}" -ge 100 ] || exit 1
+          curl -s -u "elastic:$ELASTIC_PASSWORD" -H 'Content-Type: application/json' \
+            "localhost:9200/security-logs-*/_search?size=0" \
+            -d '{"aggs":{"tags":{"terms":{"field":"tags","size":20}}}}' \
+            | jq -r '.aggregations.tags.buckets[] | "\(.key)\t\(.doc_count)"'
+          SSH=$(curl -s -u "elastic:$ELASTIC_PASSWORD" "localhost:9200/security-logs-*/_count?q=tags:ssh_brute_force_candidate" | jq '.count')
+          echo "ssh_brute_force_candidate = $SSH"; [ "$SSH" -gt 0 ] || exit 1
+
+      - name: Verify Grafana dashboard imported
+        run: |
+          set -a; . ./.env; set +a
+          curl -sf -u "admin:$GRAFANA_PASSWORD" localhost:3000/api/dashboards/uid/p13-security \
+            | jq -e '.dashboard.panels | length >= 6'
+          curl -sf -u "admin:$GRAFANA_PASSWORD" localhost:3000/api/datasources | jq -r '.[].name'
+
+      - name: Validate alert rules loaded & firing
+        run: |
+          curl -s localhost:9090/api/v1/rules | jq -r '.data.groups[].rules[] | "\(.name)\t\(.state)"'
+          for i in $(seq 1 18); do
+            N=$(curl -s localhost:9090/api/v1/alerts | jq '[.data.alerts[] | select(.state=="firing")] | length')
+            echo "[$i] alert firing: $N"
+            [ "$N" -ge 2 ] && exit 0
+            sleep 10
+          done
+          exit 1
+
+      - name: Configure Kibana SIEM detection rules
+        run: |
+          set -a; . ./.env; set +a
+          bash scripts/kibana-setup.sh
+          curl -s -u "elastic:$ELASTIC_PASSWORD" "localhost:5601/api/detection_engine/rules/_find?per_page=50" \
+            | jq -e '[.data[] | select(.enabled)] | length >= 1'
+
+      - name: Dump logs on failure
+        if: failure()
+        run: docker compose logs --tail=80
+
+      - name: Tear down
+        if: always()
+        run: docker compose --profile attack down -v

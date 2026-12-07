@@ -1,0 +1,48 @@
+# =============================================================
+# Alertmanager Configuration
+# Pertemuan 13: Security Monitoring & Observability
+# =============================================================
+# Receiver = webhook demo-app (http://demo-app:8000/webhook/...).
+# Starter memakai http://localhost:5001 -> di dalam container itu
+# menunjuk ke Alertmanager sendiri sehingga notifikasi selalu gagal.
+# Untuk produksi ganti/tambah slack_configs / email_configs.
+# =============================================================
+
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: 'default-receiver'
+  group_by: ['alertname', 'severity']
+  group_wait: 30s
+  group_interval: 2m
+  repeat_interval: 1h
+  routes:
+    - matchers: ['team="security"']
+      receiver: 'security-team'
+      group_wait: 15s
+      repeat_interval: 30m
+    - matchers: ['severity="critical"']
+      receiver: 'critical-alerts'
+      group_wait: 10s
+
+inhibit_rules:
+  - source_matchers: ['severity="critical"']
+    target_matchers: ['severity="warning"']
+    equal: ['alertname', 'instance']
+
+receivers:
+  - name: 'default-receiver'
+    webhook_configs:
+      - url: 'http://demo-app:8000/webhook/alertmanager-default'
+        send_resolved: true
+
+  - name: 'security-team'
+    webhook_configs:
+      - url: 'http://demo-app:8000/webhook/alertmanager-security'
+        send_resolved: true
+
+  - name: 'critical-alerts'
+    webhook_configs:
+      - url: 'http://demo-app:8000/webhook/alertmanager-critical'
+        send_resolved: true

@@ -1,0 +1,69 @@
+# =============================================================
+# Grafana Unified Alerting — contact point, policy, alert rule
+# Panel "Failed Logins / min" memakai rule di bawah (Stat + Alert).
+# =============================================================
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: security-webhook
+    receivers:
+      - uid: security_webhook
+        type: webhook
+        settings:
+          url: http://demo-app:8000/webhook/grafana
+          httpMethod: POST
+        disableResolveMessage: false
+
+policies:
+  - orgId: 1
+    receiver: security-webhook
+    group_by: ['grafana_folder', 'alertname']
+    group_wait: 10s
+    group_interval: 1m
+    repeat_interval: 1h
+
+groups:
+  - orgId: 1
+    name: security-auth
+    folder: Security Monitoring
+    interval: 30s
+    rules:
+      - uid: failed_logins_high
+        title: Failed Logins per minute tinggi
+        condition: C
+        for: 1m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: critical
+          team: security
+        annotations:
+          summary: Login gagal (SSH + web) melebihi 5 per menit
+          __dashboardUid__: p13-security
+          __panelId__: "2"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: prometheus_ds
+            model:
+              refId: A
+              expr: sum(rate(auth_failed_total[5m])) * 60
+              instant: true
+              intervalMs: 15000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator: { type: gt, params: [5] }

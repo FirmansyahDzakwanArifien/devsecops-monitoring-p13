@@ -1,0 +1,161 @@
+# =============================================================
+# Prometheus Security Alert Rules
+# Pertemuan 13: Security Monitoring & Observability
+# =============================================================
+# Semua expr memakai metrik yang BENAR-BENAR ada di stack ini
+# (dicek di Prometheus). Metrik di starter seperti node_failed_login_total,
+# nginx_http_requests_total{status} dan kube_pod_container_status_restarts_total
+# tidak pernah ada sehingga alert tidak mungkin firing.
+# =============================================================
+
+groups:
+
+  # ============================================================
+  # Group 1: Authentication / brute force
+  # ============================================================
+  - name: security_critical
+    rules:
+
+      # SSH brute force: dihitung dari "Failed password" di auth.log sshd
+      - alert: SSHBruteForceDetected
+        expr: sum by (service) (rate(auth_failed_total{service="ssh"}[5m])) * 60 > 2
+        for: 1m
+        labels:
+          severity: critical
+          team: security
+          category: intrusion-detection
+        annotations:
+          summary: "SSH brute force terdeteksi"
+          description: "{{ $value | printf \"%.1f\" }} login SSH gagal per menit (threshold 2/menit selama 1 menit)."
+          runbook: "Blokir IP sumber (fail2ban/firewall), nonaktifkan PasswordAuthentication."
+
+      # Brute force form login aplikasi web
+      - alert: WebLoginBruteForce
+        expr: sum(rate(auth_failed_total{service="webapp"}[5m])) * 60 > 5
+        for: 1m
+        labels:
+          severity: critical
+          team: security
+          category: intrusion-detection
+        annotations:
+          summary: "Brute force login aplikasi web"
+          description: "{{ $value | printf \"%.1f\" }} login web gagal per menit."
+
+      # Lonjakan akses tanpa otorisasi (401/403) ke API
+      - alert: UnauthorizedAPISpike
+        expr: sum(rate(http_requests_total{status=~"401|403"}[2m])) * 60 > 30
+        for: 1m
+        labels:
+          severity: warning
+          team: security
+          category: access-control
+        annotations:
+          summary: "Lonjakan akses unauthorized ke API"
+          description: "{{ $value | printf \"%.0f\" }} request 401/403 per menit (threshold 30)."
+
+  # ============================================================
+  # Group 2: HTTP / ketersediaan aplikasi
+  # ============================================================
+  - name: http_security
+    rules:
+
+      - alert: HighHTTP5xxErrorRate
+        expr: |
+          sum(rate(http_requests_total{status=~"5.."}[5m]))
+            / sum(rate(http_requests_total[5m])) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+          team: ops
+          category: availability
+        annotations:
+          summary: "HTTP 5xx error rate > 5%"
+          description: "Rasio 5xx {{ $value | humanizePercentage }}."
+
+      - alert: HighEndpointLatencyP95
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le, handler) (rate(http_req_duration_seconds_bucket[5m]))) > 1
+        for: 2m
+        labels:
+          severity: warning
+          team: ops
+          category: performance
+        annotations:
+          summary: "Latency P95 {{ $labels.handler }} > 1 detik"
+          description: "P95 = {{ $value | printf \"%.2f\" }} s. Lonjakan latency bisa menandakan DoS/abuse."
+
+      - alert: EndpointProbeFailed
+        expr: probe_success{job="blackbox-http"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          team: ops
+          category: availability
+        annotations:
+          summary: "Endpoint {{ $labels.instance }} tidak merespons 2xx"
+
+  # ============================================================
+  # Group 3: Infrastruktur
+  # ============================================================
+  - name: infrastructure_security
+    rules:
+
+      # Versi Docker Compose dari ContainerCrashLoop: proses target yang
+      # di-scrape restart berulang (process_start_time_seconds berubah)
+      - alert: ContainerCrashLoop
+        expr: changes(process_start_time_seconds[15m]) > 3
+        for: 1m
+        labels:
+          severity: warning
+          team: ops
+          category: stability
+        annotations:
+          summary: "Service {{ $labels.job }} restart berulang"
+          description: "{{ $labels.job }} restart {{ $value }} kali dalam 15 menit."
+
+      - alert: ServiceDown
+        expr: up == 0
+        for: 2m
+        labels:
+          severity: critical
+          team: ops
+          category: availability
+        annotations:
+          summary: "Target {{ $labels.job }} tidak dapat di-scrape"
+          description: "Instance {{ $labels.instance }} down > 2 menit."
+
+      - alert: DiskSpaceCritical
+        expr: |
+          (1 - node_filesystem_free_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs|ramfs|rootfs|fuse.*"}
+             / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs|ramfs|rootfs|fuse.*"}) * 100 > 90
+        for: 5m
+        labels:
+          severity: critical
+          team: ops
+          category: storage
+        annotations:
+          summary: "Disk {{ $labels.mountpoint }} terpakai > 90%"
+          description: "Pemakaian {{ $value | printf \"%.1f\" }}%."
+
+      - alert: HighCPUUsage
+        expr: 100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 90
+        for: 10m
+        labels:
+          severity: warning
+          team: security
+          category: resource-abuse
+        annotations:
+          summary: "CPU > 90% (indikasi cryptomining/DoS)"
+          description: "CPU {{ $labels.instance }} {{ $value | printf \"%.1f\" }}%."
+
+      - alert: HighMemoryUsage
+        expr: (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100 > 90
+        for: 5m
+        labels:
+          severity: warning
+          team: ops
+          category: resource
+        annotations:
+          summary: "Memori > 90%"
+          description: "Memori terpakai {{ $value | printf \"%.1f\" }}%."

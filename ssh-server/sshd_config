@@ -1,0 +1,17 @@
+# sshd lab — target simulasi brute force (HANYA untuk lab)
+Port 22
+PermitRootLogin no
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+MaxAuthTries 6
+LoginGraceTime 20
+SyslogFacility AUTH
+LogLevel INFO
+AllowTcpForwarding no
+X11Forwarding no
+Subsystem sftp internal-sftp
+# OpenSSH >= 9.8 punya PerSourcePenalties (otomatis drop IP yang gagal login).
+# Dimatikan HANYA di lab agar brute force tercatat penuh di auth.log dan
+# deteksi di SIEM/Prometheus bisa didemonstrasikan. Di produksi biarkan aktif.
+PerSourcePenalties no

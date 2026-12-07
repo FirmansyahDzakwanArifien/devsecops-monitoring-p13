@@ -146,7 +146,12 @@ jobs:
 
       - name: Dump logs on failure
         if: failure()
-        run: docker compose logs --tail=80
+        run: |
+          docker compose ps -a
+          for c in elasticsearch kibana logstash filebeat; do
+            echo "== health $c"; docker inspect -f '{{json .State.Health}}' "$c" | jq . || true
+          done
+          docker compose logs --tail=80
 
       - name: Tear down
         if: always()

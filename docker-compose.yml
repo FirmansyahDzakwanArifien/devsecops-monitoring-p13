@@ -140,7 +140,7 @@ services:
       setup:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD-SHELL", "curl -s http://localhost:9600/_node/pipelines | grep -q '\"main\"'"]
+      test: ["CMD-SHELL", "curl -s -m 5 http://127.0.0.1:9600/_node/pipelines | grep -q '\"main\"'"]
       interval: 15s
       timeout: 10s
       retries: 20

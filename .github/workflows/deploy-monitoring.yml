@@ -151,6 +151,7 @@ jobs:
           for c in elasticsearch kibana logstash filebeat; do
             echo "== health $c"; docker inspect -f '{{json .State.Health}}' "$c" | jq . || true
           done
+          docker exec logstash sh -c 'curl -sv -m 8 http://localhost:9600/ 2>&1 | tail -20' || true
           docker compose logs --tail=80
 
       - name: Tear down

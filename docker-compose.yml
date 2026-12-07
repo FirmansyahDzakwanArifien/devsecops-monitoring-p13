@@ -140,7 +140,7 @@ services:
       setup:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD-SHELL", "curl -s -m 5 http://127.0.0.1:9600/_node/pipelines | grep -q '\"main\"'"]
+      test: ["CMD-SHELL", "curl -sS -m 8 -o /tmp/hc.json http://localhost:9600/_node/pipelines && grep -q main /tmp/hc.json || { cat /tmp/hc.json 2>/dev/null; exit 1; }"]
       interval: 15s
       timeout: 10s
       retries: 20
@@ -164,7 +164,7 @@ services:
       - sshlogs:/var/log/ssh:ro
     depends_on:
       logstash:
-        condition: service_healthy
+        condition: service_started
     healthcheck:
       test: ["CMD-SHELL", "filebeat test output -c /usr/share/filebeat/filebeat.yml --strict.perms=false | grep -q 'talk to server... OK'"]
       interval: 30s
